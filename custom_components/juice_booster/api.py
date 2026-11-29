@@ -7,15 +7,9 @@ import base64
 from collections.abc import Mapping
 import json
 import logging
-from typing import Any
-
-import ssl
 from pathlib import Path
-
-ssl_context = ssl.create_default_context()
-ssl_context.load_verify_locations(
-    Path(__file__).parent / "certs" / "juice_ca.pem"
-)
+import ssl
+from typing import Any
 
 from aiohttp import ClientError, ClientResponse, ClientSession
 
@@ -30,6 +24,12 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 20
+
+# The bundled Juice chain lacks extensions required by OpenSSL's strict mode.
+# Keep hostname and certificate verification enabled for the legacy Juice CA.
+_JUICE_CA_FILE = Path(__file__).parent / "certs" / "juice_ca.pem"
+_JUICE_SSL_CONTEXT = ssl.create_default_context(cafile=_JUICE_CA_FILE)
+_JUICE_SSL_CONTEXT.verify_flags &= ~ssl.VERIFY_X509_STRICT
 
 
 class JuiceBoosterApiError(Exception):
@@ -151,26 +151,13 @@ class JuiceBoosterApi:
             await self.async_login()
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT):
-                request_kwargs = {
-                    "headers": {"Authorization": f"Bearer {self.access_token}"},
-                    "json": json_data,
-                }
-
-                if url.startswith(
-                    (
-                        "https://profile.juice-pilot.com/",
-                        "https://charging.juice-pilot.com/",
-                        "https://device.juice-pilot.com/",
-                    )
-                ):
-                    request_kwargs["ssl"] = False
-                else:
-                    request_kwargs["ssl"] = ssl_context
-
                 response = await self._session.request(
                     method,
                     url,
-                    **request_kwargs,
+                    headers={"Authorization": f"Bearer {self.access_token}"},
+                    json=json_data,
+                    ssl=_JUICE_SSL_CONTEXT,
+                    allow_redirects=False,
                 )
                 if response.status == 401 and retry_auth:
                     await response.read()
@@ -185,7 +172,7 @@ class JuiceBoosterApi:
             raise JuiceBoosterConnectionError("Unable to reach J+ Pilot cloud") from err
         if response.status in (401, 403):
             raise JuiceBoosterAuthError("J+ Pilot rejected the credentials")
-        if response.status >= 400:
+        if response.status >= 300:
             raise JuiceBoosterApiError(f"J+ Pilot returned HTTP {response.status}: {payload}")
         return dict(payload) if isinstance(payload, Mapping) else {}
 
